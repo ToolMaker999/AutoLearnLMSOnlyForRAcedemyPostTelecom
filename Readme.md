@@ -63,7 +63,7 @@ ollama list
 3. Nếu cài đặt thành công, góc trên bên phải màn hình sẽ hiện thông báo màu xanh:
    > **Rikkei LMS Auto Learner (Phan Legend v15.0.1)** — *Đã kết nối Ollama AI (`qwen3.5:4b`)*
    
-   ![Thông báo xác nhận kết nối Ollama thành công]!(image-2.png)
+   ![Thông báo xác nhận kết nối Ollama thành công](image-2.png)
 4. Nếu Tampermonkey hiện hộp thoại hỏi quyền truy cập `localhost` (`Cross-Origin Request`), chọn **Always allow domain (Luôn cho phép)**.
 5. Để yên tab trình duyệt chạy tự động qua từng chặng (**Video → Bài đọc → Trắc nghiệm → Bài tiếp theo**). Mở `F12 → Console` để theo dõi log kết nối và các bước tự động:
 
