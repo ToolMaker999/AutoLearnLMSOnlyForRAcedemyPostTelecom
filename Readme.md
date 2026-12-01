@@ -1,7 +1,6 @@
 # Rikkei LMS Auto Learner (v15.0.1)
 
 Userscript hỗ trợ tự động học và hoàn thành các chặng bài học trên **Rikkei LMS** (`https://lms-student.rikkei.edu.vn/`) bằng AI chạy cục bộ qua **Ollama** (`qwen3.5:4b`), tối ưu tốc độ phản hồi và độ chính xác với **JSON Schema chuẩn Unicode NFC**.
-
 ---
 
 ## Tính năng chính
@@ -63,8 +62,12 @@ ollama list
 2. Truy cập vào bất kỳ bài học nào.
 3. Nếu cài đặt thành công, góc trên bên phải màn hình sẽ hiện thông báo màu xanh:
    > **Rikkei LMS Auto Learner (Phan Legend v15.0.1)** — *Đã kết nối Ollama AI (`qwen3.5:4b`)*
+   
+   ![Thông báo xác nhận kết nối Ollama thành công]!(image-2.png)
 4. Nếu Tampermonkey hiện hộp thoại hỏi quyền truy cập `localhost` (`Cross-Origin Request`), chọn **Always allow domain (Luôn cho phép)**.
-5. Để yên tab trình duyệt chạy tự động qua từng chặng (**Video → Bài đọc → Trắc nghiệm → Bài tiếp theo**). Bạn có thể mở `F12 → Console` để theo dõi log chi tiết từng bước.
+5. Để yên tab trình duyệt chạy tự động qua từng chặng (**Video → Bài đọc → Trắc nghiệm → Bài tiếp theo**). Mở `F12 → Console` để theo dõi log kết nối và các bước tự động:
+
+   ![Log xác nhận script đã kết nối Ollama](image-1.png)
 
 ---
 
@@ -95,6 +98,4 @@ var POPUP_AI_TIMEOUT_MS = 9500;    // Thời gian tối đa (ms) cho AI suy lu�
   - Kiểm tra Tampermonkey đã bật script (`Enabled`) và URL thuộc `https://lms-student.rikkei.edu.vn/*`.
   - Tải lại trang (`F5`) sau khi lưu script.
 
-##Tình huống được xem là kích hoạt thành công
-![alt text](image.png)
-![alt text](image-1.png) - F12 là thấy
+   
