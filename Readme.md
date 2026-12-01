@@ -94,3 +94,7 @@ var POPUP_AI_TIMEOUT_MS = 9500;    // Thời gian tối đa (ms) cho AI suy lu�
 - **Script không chạy trên trang bài học**:
   - Kiểm tra Tampermonkey đã bật script (`Enabled`) và URL thuộc `https://lms-student.rikkei.edu.vn/*`.
   - Tải lại trang (`F5`) sau khi lưu script.
+
+##Tình huống được xem là kích hoạt thành công
+![alt text](image.png)
+![alt text](image-1.png) - F12 là thấy
