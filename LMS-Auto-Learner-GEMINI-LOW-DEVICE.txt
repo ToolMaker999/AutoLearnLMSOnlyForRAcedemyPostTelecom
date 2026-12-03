@@ -362,6 +362,39 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
         }
     }
 
+    function getNodeCleanText(node) {
+        if (!node) return '';
+        var t = (node.innerText || '').trim();
+        if (!t) t = (node.textContent || '').trim();
+        return t;
+    }
+
+    function waitForElementViaObserver(finderFn, timeoutMs) {
+        var immediate = finderFn();
+        if (immediate) return Promise.resolve(immediate);
+        return new Promise(function (resolve) {
+            var settled = false;
+            var obs = null;
+            var timer = null;
+            var done = function (el) {
+                if (settled) return;
+                settled = true;
+                if (obs) { try { obs.disconnect(); } catch (e) {} }
+                if (timer) clearTimeout(timer);
+                resolve(el || null);
+            };
+            var check = function () {
+                var found = finderFn();
+                if (found) done(found);
+            };
+            try {
+                obs = new MutationObserver(check);
+                obs.observe(document.documentElement || document.body, { childList: true, subtree: true, attributes: true });
+            } catch (eObs) {}
+            timer = setTimeout(function () { done(finderFn()); }, timeoutMs || 3500);
+        });
+    }
+
     function waitForGeminiResponseViaObserver(beforeCount, beforeLastText, timeoutMs) {
         return new Promise(function (resolve, reject) {
             var settled = false;
@@ -382,7 +415,7 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
                 if (settled) return;
                 var nowNodes = getGeminiResponseNodes();
                 var nowCount = nowNodes.length;
-                var latestText = nowCount > 0 ? (nowNodes[nowCount - 1].innerText || '').trim() : '';
+                var latestText = nowCount > 0 ? getNodeCleanText(nowNodes[nowCount - 1]) : '';
 
                 if (nowCount > beforeCount || (nowCount > 0 && latestText.length > 0 && latestText !== beforeLastText)) {
                     sawNewResponse = true;
@@ -398,7 +431,8 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
                 var stableMs = Date.now() - lastChangeAt;
                 var hasActions = hasCompletionActionsForLatestResponse();
 
-                if (!generating && latestText.length > 0 && ((hasActions && stableMs >= 500) || stableMs >= 1400)) {
+                // Chốt NGAY LẬP TỨC bên trong MutationObserver khi hết nút Dừng và đã hiện thanh nút Sao chép (không phụ thuộc timer ở tab nền!)
+                if (!generating && latestText.length > 0 && (hasActions || stableMs >= 1400)) {
                     settled = true;
                     cleanup();
                     resolve(latestText);
@@ -430,28 +464,21 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
         try {
             await startNewGeminiChatIfNeeded();
 
-            var inputEl = null;
-            for (var waitIn = 0; waitIn < 15; waitIn++) {
-                inputEl = findGeminiInputBox();
-                if (inputEl && isVisibleEl(inputEl)) break;
-                await sleep(200);
-            }
+            var inputEl = await waitForElementViaObserver(function () {
+                var el = findGeminiInputBox();
+                return (el && isVisibleEl(el)) ? el : null;
+            }, 4000);
             if (!inputEl) {
                 throw new Error('Không tìm thấy ô nhập liệu trên gemini.google.com (hãy đảm bảo bạn đã đăng nhập).');
             }
 
             var beforeNodes = getGeminiResponseNodes();
             var beforeCount = beforeNodes.length;
-            var beforeLastText = beforeCount > 0 ? (beforeNodes[beforeCount - 1].innerText || '').trim() : '';
+            var beforeLastText = beforeCount > 0 ? getNodeCleanText(beforeNodes[beforeCount - 1]) : '';
 
             await setGeminiInputPrompt(inputEl, req.prompt);
 
-            var sendBtn = null;
-            for (var waitBtn = 0; waitBtn < 15; waitBtn++) {
-                sendBtn = findGeminiSendButton();
-                if (sendBtn) break;
-                await sleep(120);
-            }
+            var sendBtn = await waitForElementViaObserver(findGeminiSendButton, 3000);
 
             if (sendBtn) {
                 sendBtn.click();
@@ -2285,87 +2312,69 @@ async function processQuizExamStage(questions) {
         if (!allAlreadySelected || domIsBlacklisted) {
             var lessonContext = getCurrentLessonHeaderContext();
             var normalizedSubmission = {};
-            var retryBaseline = currentFailures.length > 0 ? getBestRetryBaseline(currentFailures, questions) : null;
+            var isRetry = currentFailures.length > 0;
+            var allQuestionsText = questions.map(formatExamQuestionForPrompt).join('\n\n');
 
-            if (retryBaseline && retryBaseline.scorePercent >= 60 && retryBaseline.approxWrong <= 2) {
-                // SURGICAL RETRY: Giữ nguyên bản điểm cao nhất, chỉ sửa đúng số câu sai!
-                normalizedSubmission = JSON.parse(JSON.stringify(retryBaseline.baselineSub));
-                var lockedMap = deltaInfo.lockedCorrectMap || {};
-                questions.forEach(function (q) {
-                    var sk = getQuestionSemanticKey(q);
-                    if (sk && Object.prototype.hasOwnProperty.call(lockedMap, sk)) {
-                        var ll = mapSemanticChoiceToCurrentLetters(lockedMap[sk], q);
-                        if (ll.length > 0) normalizedSubmission[String(q.index + 1)] = ll;
+            var retryGuidance = '';
+            if (isRetry) {
+                var lastFail = currentFailures[currentFailures.length - 1];
+                var lastScoreTxt = (lastFail && typeof lastFail.scorePercent === 'number') ? (lastFail.scorePercent + '%') : 'chưa đạt 100%';
+                retryGuidance += 'CẢNH BÁO LÀM LẠI (LẦN THỬ #' + (currentFailures.length + 1) + ' — LẦN TRƯỚC CHỈ ĐẠT ' + lastScoreTxt + ', CHƯA ĐẠT 100%):\n';
+                retryGuidance += '- Bộ câu hỏi lần này có thể đã bị THAY ĐỔI câu mới hoặc XÁO TRỘN thứ tự câu & đáp án A/B/C/D.\n';
+                retryGuidance += '- HÃY ĐỌC LẠI TỪ ĐẦU VÀ XEM XÉT THẬT KỸ TỪNG CÂU MỘT! Với mọi câu có code/thuật toán/vòng lặp/list/stack, hãy tự chạy tay từng bước thật cẩn thận rồi đối chiếu từng lựa chọn, TUYỆT ĐỐI KHÔNG chép vội đáp án cũ ở tin nhắn phía trên!\n';
+
+                // Nếu có câu hỏi trùng từ lần trước, quy đổi sang chữ cái mới hiện tại để AI biết đáp án cũ đã chọn
+                var prevNotes = [];
+                currentFailures.forEach(function (att, idx) {
+                    if (!att || !att.semanticAnswers) return;
+                    var matchedMap = {};
+                    questions.forEach(function (q) {
+                        var sk = getQuestionSemanticKey(q);
+                        if (!sk || !Object.prototype.hasOwnProperty.call(att.semanticAnswers, sk)) return;
+                        var qKey = String(q.index + 1);
+                        if (q.type === 'CHOICE') {
+                            var mappedL = mapSemanticChoiceToCurrentLetters(att.semanticAnswers[sk], q);
+                            if (mappedL.length > 0) matchedMap[qKey] = mappedL;
+                        } else {
+                            matchedMap[qKey] = (att.displayAnswers && att.displayAnswers[sk]) ? att.displayAnswers[sk] : att.semanticAnswers[sk];
+                        }
+                    });
+                    if (Object.keys(matchedMap).length > 0) {
+                        var sc = typeof att.scorePercent === 'number' ? (att.scorePercent + '%') : 'chưa đạt';
+                        prevNotes.push('- Lần ' + (idx + 1) + ' (' + sc + ', các câu trùng đã quy đổi sang chữ cái mới): ' + JSON.stringify(matchedMap));
                     }
                 });
-
-                var candidateQs = questions.filter(function (q) { return !Object.prototype.hasOwnProperty.call(lockedMap, getQuestionSemanticKey(q)); });
-                var maxEdits = Math.min(retryBaseline.approxWrong, Math.max(1, candidateQs.length));
-
-                if (candidateQs.length > 0) {
-                    console.log('%c[Phan Legend - Gemini Surgical Retry] Giữ nguyên bản ' + retryBaseline.scorePercent + '%, gửi Gemini rà soát sửa đúng ' + maxEdits + ' câu...', 'color: #f59e0b; font-weight: bold;');
-                    var auditBlocks = candidateQs.map(function (q) {
-                        var qNum = q.index + 1;
-                        var curLetters = normalizedSubmission[String(qNum)] || [];
-                        var curDesc = curLetters.map(function (l) {
-                            var o = q.options.find(function (opt) { return opt.letter === l; });
-                            return l + ' ("' + (o ? o.cleanText : '') + '")';
-                        }).join(', ');
-                        var elimOpts = q.options.filter(function (o) { return isOptionEliminatedForQuestion(q, o.letter, deltaInfo); }).map(function (o) { return o.letter; });
-                        return formatExamQuestionForPrompt(q) + '\n=> Đang chọn ở bản ' + retryBaseline.scorePercent + '%: ' + curDesc +
-                            (elimOpts.length > 0 ? ('\n=> CẤM CHỌN (đã chứng minh sai): ' + elimOpts.join(', ')) : '');
-                    }).join('\n\n');
-
-                    var sysSurgical = 'Bạn là chuyên gia CNTT rà soát bài trắc nghiệm.\n' +
-                        'Tổ hợp đang chọn đạt ' + retryBaseline.scorePercent + '% (chỉ sai đúng ' + maxEdits + ' câu).\n' +
-                        'Hãy chạy tay cẩn thận từng đoạn code / logic, giữ nguyên câu đúng và CHỈ TRẢ VỀ ĐÚNG ' + maxEdits + ' câu sai cần sửa.\n' +
-                        'CHỈ xuất DUY NHẤT 1 khối JSON: {"changes": [{"q": số_câu, "new_answer": ["B"]}]}';
-                    var usrSurgical = (lessonContext ? ('BÀI HỌC: ' + lessonContext + '\n\n') : '') + auditBlocks;
-
-                    try {
-                        var rawAudit = await callGeminiWeb(sysSurgical, usrSurgical, { task: 'Quiz Retry', timeoutMs: 55000 });
-                        var parsedAudit = safeParseJsonObject(rawAudit);
-                        var changes = Array.isArray(parsedAudit.changes) ? parsedAudit.changes.slice(0, maxEdits) : [];
-                        changes.forEach(function (ch) {
-                            var qNum = parseInt(ch.q, 10);
-                            var targetQ = candidateQs.find(function (q) { return (q.index + 1) === qNum; });
-                            if (!targetQ) return;
-                            var newLetters = convertChoiceValToLetters(ch.new_answer, targetQ);
-                            if (newLetters.length === 0) return;
-                            if (!targetQ.isMultipleChoice && isOptionEliminatedForQuestion(targetQ, newLetters[0], deltaInfo)) return;
-                            normalizedSubmission[String(qNum)] = newLetters;
-                            console.log('%c[Phan Legend - Gemini Surgical Retry] Sửa Câu ' + qNum + ' -> ' + newLetters.join(','), 'color: #10b981; font-weight: bold;');
-                        });
-                    } catch (errAudit) {
-                        console.warn('[Phan Legend - Surgical Retry] Lỗi gọi Gemini:', errAudit);
-                    }
+                if (prevNotes.length > 0) {
+                    retryGuidance += 'Lịch sử các tổ hợp cũ chưa đạt (KHÔNG lặp lại nguyên tổ hợp cũ):\n' + prevNotes.join('\n') + '\n';
                 }
-            } else {
-                // GIẢI 1 LƯỢT TOÀN BỘ 5 CÂU TRÊN GEMINI WEB (~4-6 GIÂY, ĐỘ CHÍNH XÁC RẤT CAO)
-                console.log('%c[Phan Legend - Gemini Quiz] Đang gửi ' + questions.length + ' câu hỏi sang tab gemini.google.com (lần thử #' + (currentFailures.length + 1) + ')...', 'color: #3b82f6; font-weight: bold;');
-                var allQuestionsText = questions.map(formatExamQuestionForPrompt).join('\n\n');
-                var sysQuiz = 'Bạn là chuyên gia CNTT giải bài trắc nghiệm đạt 100/100 điểm.\n' +
-                    'QUY TẮC BẮT BUỘC:\n' +
-                    '1. Với mọi câu có đoạn code Python/thuật toán, hãy tự chạy tay từng dòng code, từng chỉ số vòng lặp và trạng thái list/stack thật chính xác.\n' +
-                    '2. CHỈ xuất DUY NHẤT 1 khối JSON đúng định dạng {"answers": {"1": ["A"], "2": ["B"], ...}} cho đủ từ "1" đến "' + questions.length + '".\n' +
-                    '   - Trắc nghiệm 1 đáp án: ["B"]; nhiều đáp án: ["A", "C"]\n' +
-                    '   - Điền khuyết: {"0": "từ1"}\n' +
-                    '   - Nối cặp: {"1": 2, "2": 1}\n' +
-                    '   - Sắp xếp: [2, 1, 3]';
+                retryGuidance += '\n';
+            }
 
-                var usrQuiz = (lessonContext ? ('BÀI HỌC: ' + lessonContext + '\n\n') : '') +
-                    'DANH SÁCH ' + questions.length + ' CÂU HỎI:\n\n' + allQuestionsText;
+            console.log('%c[Phan Legend - Gemini Quiz] Đang gửi FULL ' + questions.length + ' câu hỏi sang tab gemini.google.com (lần thử #' + (currentFailures.length + 1) + (isRetry ? ' — chế độ rà soát kỹ' : '') + ')...', 'color: #3b82f6; font-weight: bold;');
 
-                var rawQuiz = await callGeminiWeb(sysQuiz, usrQuiz, { task: 'Quiz (' + questions.length + ' câu)', timeoutMs: 70000 });
-                var parsedAnswers = safeParseQuizJson(rawQuiz);
+            var sysQuiz = 'Bạn là chuyên gia CNTT giải bài trắc nghiệm đạt 100/100 điểm.\n' +
+                'QUY TẮC BẮT BUỘC:\n' +
+                '1. Với mọi câu có đoạn code Python/thuật toán, hãy tự chạy tay từng dòng code, từng chỉ số vòng lặp và trạng thái list/stack thật chính xác.\n' +
+                (isRetry ? '2. ĐÂY LÀ LƯỢT LÀM LẠI VÌ LẦN TRƯỚC CHƯA ĐẠT 100%: Hãy kiểm tra kỹ gấp đôi từng câu và từng bẫy nhỏ trong đề/code, không lặp lại lỗi sai cũ.\n' : '') +
+                (isRetry ? '3' : '2') + '. CHỈ xuất DUY NHẤT 1 khối JSON đúng định dạng {"answers": {"1": ["A"], "2": ["B"], ...}} cho đủ từ "1" đến "' + questions.length + '".\n' +
+                '   - Trắc nghiệm 1 đáp án: ["B"]; nhiều đáp án: ["A", "C"]\n' +
+                '   - Điền khuyết: {"0": "từ1"}\n' +
+                '   - Nối cặp: {"1": 2, "2": 1}\n' +
+                '   - Sắp xếp: [2, 1, 3]';
 
-                for (var pIdx = 0; pIdx < questions.length; pIdx++) {
-                    var pKey = String(questions[pIdx].index + 1);
-                    var rawEntry = Object.prototype.hasOwnProperty.call(parsedAnswers, pKey) ? parsedAnswers[pKey] : undefined;
-                    if (rawEntry === undefined || rawEntry === null) continue;
-                    var val = (rawEntry && typeof rawEntry === 'object' && !Array.isArray(rawEntry) && Object.prototype.hasOwnProperty.call(rawEntry, 'a')) ? rawEntry.a : rawEntry;
-                    if (val !== undefined && val !== null) normalizedSubmission[pKey] = val;
-                }
+            var usrQuiz = (lessonContext ? ('BÀI HỌC: ' + lessonContext + '\n\n') : '') +
+                retryGuidance +
+                'DANH SÁCH FULL ' + questions.length + ' CÂU HỎI HIỆN TẠI:\n\n' + allQuestionsText;
+
+            var rawQuiz = await callGeminiWeb(sysQuiz, usrQuiz, { task: isRetry ? ('Quiz Làm lại #' + (currentFailures.length + 1)) : ('Quiz (' + questions.length + ' câu)'), timeoutMs: 75000 });
+            var parsedAnswers = safeParseQuizJson(rawQuiz);
+
+            for (var pIdx = 0; pIdx < questions.length; pIdx++) {
+                var pKey = String(questions[pIdx].index + 1);
+                var rawEntry = Object.prototype.hasOwnProperty.call(parsedAnswers, pKey) ? parsedAnswers[pKey] : undefined;
+                if (rawEntry === undefined || rawEntry === null) continue;
+                var val = (rawEntry && typeof rawEntry === 'object' && !Array.isArray(rawEntry) && Object.prototype.hasOwnProperty.call(rawEntry, 'a')) ? rawEntry.a : rawEntry;
+                if (val !== undefined && val !== null) normalizedSubmission[pKey] = val;
             }
 
             if (currentFailures.length > 0 && isSubmissionInBlacklist(normalizedSubmission, currentFailures, questions)) {
