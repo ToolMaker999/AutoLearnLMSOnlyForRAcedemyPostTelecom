@@ -37,7 +37,47 @@ var BRIDGE_CLAIM_KEY = 'lms_gemini_bridge_claim_v16_2';
 var BRIDGE_PING_KEY = 'lms_gemini_bridge_ping_v16_2';
 var BRIDGE_OPEN_LOCK_KEY = 'lms_gemini_bridge_open_lock_v16_2';
 
-// Bộ đếm thời gian chống bóp nhịp ở tab nền (dùng Web Worker khi CSP cho phép, fallback setInterval)
+// Bộ đếm thời gian chống bóp nhịp ở tab nền (dùng chung 1 Web Worker cho toàn bộ setTimeout & setInterval trong script)
+var _nativeSetTimeout = window.setTimeout.bind(window);
+var _nativeClearTimeout = window.clearTimeout.bind(window);
+var _bgTimerWorker = null;
+var _bgTimerCallbacks = {};
+var _bgTimerSeq = 0;
+
+(function initBgTimerWorker() {
+    try {
+        var code = 'var t={}; onmessage=function(e){ var d=e.data; if(d.c==="s"){ t[d.i]=setTimeout(function(){ delete t[d.i]; postMessage(d.i); }, d.m); } else if(d.c==="x"){ clearTimeout(t[d.i]); delete t[d.i]; } };';
+        var blob = new Blob([code], { type: 'application/javascript' });
+        _bgTimerWorker = new Worker(URL.createObjectURL(blob));
+        _bgTimerWorker.onmessage = function (e) {
+            var id = e.data;
+            var cb = _bgTimerCallbacks[id];
+            if (cb) {
+                delete _bgTimerCallbacks[id];
+                try { cb(); } catch (err) {}
+            }
+        };
+    } catch (e) {
+        _bgTimerWorker = null;
+    }
+})();
+
+function setTimeout(fn, ms) {
+    if (!_bgTimerWorker) return _nativeSetTimeout(fn, ms);
+    var id = ++_bgTimerSeq;
+    _bgTimerCallbacks[id] = fn;
+    _bgTimerWorker.postMessage({ c: 's', i: id, m: Math.max(0, Number(ms) || 0) });
+    return id;
+}
+
+function clearTimeout(id) {
+    if (!_bgTimerWorker) { _nativeClearTimeout(id); return; }
+    if (_bgTimerCallbacks[id]) {
+        delete _bgTimerCallbacks[id];
+        _bgTimerWorker.postMessage({ c: 'x', i: id });
+    }
+}
+
 function createBackgroundInterval(callback, intervalMs) {
     try {
         var workerCode = 'setInterval(function(){ postMessage(1); }, ' + Math.max(100, Number(intervalMs) || 500) + ');';
@@ -170,7 +210,7 @@ if (window !== window.top) {
             }
         }, true);
 
-        setInterval(function () {
+        createBackgroundInterval(function () {
             var video = document.querySelector('video');
             if (video) {
                 if (video.playbackRate !== VIDEO_SPEED) video.playbackRate = VIDEO_SPEED;
@@ -217,8 +257,23 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
 
     var workerId = 'gem_' + Math.random().toString(36).slice(2, 10) + '_' + Date.now();
     var workerBusy = false;
+    var isPrimaryGeminiTab = false;
     var handledReqIds = {};
     var turnsInCurrentChat = 0;
+
+    // Dùng Web Locks API (atomic 100% giữa mọi tab của Chrome) để đảm bảo TUYỆT ĐỐI chỉ 1 tab Gemini duy nhất được phép chạy
+    if (navigator && navigator.locks && typeof navigator.locks.request === 'function') {
+        navigator.locks.request('rikkei_lms_gemini_primary_worker_v16_2', function () {
+            isPrimaryGeminiTab = true;
+            sendGeminiHeartbeat();
+            var pending = GM_getValue(BRIDGE_REQ_KEY, null);
+            if (pending) tryHandleIncomingRequest(pending);
+            // Giữ khóa cho đến khi tab chính này đóng lại
+            return new Promise(function () {});
+        });
+    } else {
+        isPrimaryGeminiTab = true;
+    }
 
     function sleep(ms) {
         return new Promise(function (r) { setTimeout(r, ms); });
@@ -260,8 +315,12 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
 
     function isVisibleEl(el) {
         if (!el || !el.isConnected) return false;
-        var st = window.getComputedStyle(el);
-        if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+        var cur = el;
+        while (cur && cur.nodeType === 1) {
+            var st = window.getComputedStyle(cur);
+            if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+            cur = cur.parentElement;
+        }
         return true;
     }
 
@@ -282,11 +341,15 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
         return null;
     }
 
-    function isGeminiGenerating() {
+    function isGeminiStopButtonVisible() {
         var stopBtn = document.querySelector('.send-button-container gem-icon-button.send-button.stop button') ||
             document.querySelector('button.send-button.stop') ||
             document.querySelector('button[aria-label*="Dừng trả lời"], button[aria-label*="Stop response"], button[aria-label*="Dừng"]');
-        if (stopBtn && isVisibleEl(stopBtn)) return true;
+        return Boolean(stopBtn && isVisibleEl(stopBtn));
+    }
+
+    function isGeminiGenerating() {
+        if (isGeminiStopButtonVisible()) return true;
         var spinner = document.querySelector('response-container .loading, .response-streaming, mat-progress-bar');
         if (spinner && isVisibleEl(spinner)) return true;
         return false;
@@ -304,8 +367,12 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
         var containers = Array.from(document.querySelectorAll('response-container, model-response'));
         if (containers.length === 0) return false;
         var last = containers[containers.length - 1];
-        var copyBtn = last.querySelector('button[aria-label*="Sao chép"], button[aria-label*="Copy"], gem-icon-button[data-test-id*="copy"]');
-        return Boolean(copyBtn && isVisibleEl(copyBtn));
+        var actionBtn = last.querySelector(
+            'button[aria-label*="Sao chép"], button[aria-label*="Copy"], ' +
+            'button[aria-label*="Câu trả lời tốt"], button[aria-label*="Good response"], ' +
+            'copy-button button, message-actions button, gem-icon-button[data-test-id*="copy"]'
+        );
+        return Boolean(actionBtn && isVisibleEl(actionBtn));
     }
 
     async function startNewGeminiChatIfNeeded() {
@@ -395,6 +462,33 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
         });
     }
 
+    function hasValidJsonIfExpected(text) {
+        if (!text) return false;
+        var cleaned = text.replace(/```(?:json)?/gi, '').replace(/```/g, '').trim();
+        var firstBrace = cleaned.indexOf('{');
+        if (firstBrace === -1) return true; // Không phải JSON thì không chặn
+        var depth = 0, inStr = false, esc = false;
+        for (var i = firstBrace; i < cleaned.length; i++) {
+            var ch = cleaned[i];
+            if (inStr) {
+                if (esc) esc = false;
+                else if (ch === '\\') esc = true;
+                else if (ch === '"') inStr = false;
+            } else {
+                if (ch === '"') inStr = true;
+                else if (ch === '{') depth++;
+                else if (ch === '}') {
+                    depth--;
+                    if (depth === 0) {
+                        // Đã đóng đủ ngoặc '{...}' cân bằng -> không bị cắt cụt (chấp nhận cả xuống dòng thật trong chuỗi JSON để LMS tự parse)
+                        return true;
+                    }
+                }
+            }
+        }
+        return false; // JSON chưa đóng ngoặc '}' -> Gemini đang stream dở!
+    }
+
     function waitForGeminiResponseViaObserver(beforeCount, beforeLastText, timeoutMs) {
         return new Promise(function (resolve, reject) {
             var settled = false;
@@ -427,12 +521,22 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
                     lastChangeAt = Date.now();
                 }
 
-                var generating = isGeminiGenerating();
+                var stopVisible = isGeminiStopButtonVisible();
+                var generating = stopVisible || isGeminiGenerating();
                 var stableMs = Date.now() - lastChangeAt;
-                var hasActions = hasCompletionActionsForLatestResponse();
+                var hasActions = (nowCount > beforeCount) && hasCompletionActionsForLatestResponse();
+                var jsonReady = hasValidJsonIfExpected(latestText);
 
-                // Chốt NGAY LẬP TỨC bên trong MutationObserver khi hết nút Dừng và đã hiện thanh nút Sao chép (không phụ thuộc timer ở tab nền!)
-                if (!generating && latestText.length > 0 && (hasActions || stableMs >= 1400)) {
+                // Nếu đã có nút hành động hoàn tất (Sao chép / Câu trả lời tốt) và nút Dừng đã ẩn + JSON đã đóng ngoặc cân bằng -> chốt ngay lập tức!
+                if ((nowCount > beforeCount) && hasActions && !stopVisible && latestText.length > 0 && jsonReady) {
+                    settled = true;
+                    cleanup();
+                    resolve(latestText);
+                    return;
+                }
+
+                // Chốt khi KHÔNG còn sinh chữ, JSON đã đóng ngoặc cân bằng và đã có nút hành động hoặc ổn định
+                if (!generating && latestText.length > 0 && jsonReady && (hasActions || stableMs >= 1400)) {
                     settled = true;
                     cleanup();
                     resolve(latestText);
@@ -514,22 +618,12 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
     }
 
     async function tryHandleIncomingRequest(req) {
+        if (!isPrimaryGeminiTab) return;
         if (!req || !req.id || !req.prompt) return;
         if (handledReqIds[req.id] || workerBusy) return;
         if (req.ts && (Date.now() - req.ts > 120000)) return;
 
-        // Khóa phân tán tránh 2 tab Gemini cùng xử lý 1 request
-        var existingClaim = GM_getValue(BRIDGE_CLAIM_KEY, null);
-        if (existingClaim && existingClaim.id === req.id && existingClaim.workerId !== workerId) {
-            return;
-        }
-        GM_setValue(BRIDGE_CLAIM_KEY, { id: req.id, workerId: workerId, ts: Date.now() });
-        await sleep(120);
-        var confirmClaim = GM_getValue(BRIDGE_CLAIM_KEY, null);
-        if (!confirmClaim || confirmClaim.id !== req.id || confirmClaim.workerId !== workerId) {
-            return;
-        }
-
+        // Đánh dấu ngay lập tức TRƯỚC mọi lệnh await để tránh race condition chạy song song 2 lần
         handledReqIds[req.id] = true;
         workerBusy = true;
         try {
@@ -540,6 +634,10 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
     }
 
     function sendGeminiHeartbeat(pongId) {
+        if (!isPrimaryGeminiTab) {
+            updateGeminiBridgeBadge('⏸️ LMS Bridge: Tab phụ (chỉ chạy 1 tab chính)', '#64748b');
+            return;
+        }
         var ready = Boolean(findGeminiInputBox());
         GM_setValue(BRIDGE_HB_KEY, {
             workerId: workerId,
@@ -721,7 +819,7 @@ async function pingGeminiBridge(timeoutMs) {
         var finish = function (val) {
             if (settled) return;
             settled = true;
-            if (pollTimer) clearInterval(pollTimer);
+            if (pollTimer) { try { pollTimer.stop(); } catch (e0) {} }
             if (timer) clearTimeout(timer);
             if (listenerId !== null && typeof GM_removeValueChangeListener === 'function') {
                 try { GM_removeValueChangeListener(listenerId); } catch (e) {}
@@ -738,7 +836,7 @@ async function pingGeminiBridge(timeoutMs) {
                 checkPong(newVal);
             });
         }
-        pollTimer = setInterval(function () { checkPong(GM_getValue(BRIDGE_HB_KEY, null)); }, 200);
+        pollTimer = createBackgroundInterval(function () { checkPong(GM_getValue(BRIDGE_HB_KEY, null)); }, 200);
         timer = setTimeout(function () { finish(false); }, waitMs);
 
         GM_setValue(BRIDGE_PING_KEY, { id: pingId, ts: Date.now() });
@@ -809,7 +907,7 @@ async function callGeminiWeb(systemPrompt, userPrompt, opts) {
         var hardTimer = null;
 
         var cleanup = function () {
-            if (pollTimer) clearInterval(pollTimer);
+            if (pollTimer) { try { pollTimer.stop(); } catch (e0) {} }
             if (hardTimer) clearTimeout(hardTimer);
             if (listenerId !== null && typeof GM_removeValueChangeListener === 'function') {
                 try { GM_removeValueChangeListener(listenerId); } catch (e) {}
@@ -833,7 +931,7 @@ async function callGeminiWeb(systemPrompt, userPrompt, opts) {
             });
         }
 
-        pollTimer = setInterval(function () {
+        pollTimer = createBackgroundInterval(function () {
             checkRes(GM_getValue(BRIDGE_RES_KEY, null));
         }, 350);
 
@@ -1233,10 +1331,35 @@ async function fillTipTapEditorGuaranteed(editorEl, text) {
         var pmEl = editorEl.classList.contains('ProseMirror') ? editorEl : (editorEl.querySelector('.ProseMirror') || editorEl);
         pmEl.scrollIntoView({ behavior: 'instant', block: 'center' });
         await new Promise(function (r) { setTimeout(r, 50); });
-        pmEl.focus();
 
         var normalizedText = normalizeUnicodeText(text);
         var cleanHtml = convertMarkdownToTipTapHtml(normalizedText);
+
+        // Ưu tiên cập nhật trực tiếp qua ProseMirror EditorView transaction (chạy 100% kể cả khi tab LMS đang ở nền, tự kích hoạt React onUpdate & bật nút Nộp)
+        try {
+            var pmView = (pmEl.pmViewDesc && pmEl.pmViewDesc.view) || (editorEl.pmViewDesc && editorEl.pmViewDesc.view);
+            if (pmView && pmView.state && pmView.state.schema && typeof pmView.dispatch === 'function') {
+                var schema = pmView.state.schema;
+                var paraType = schema.nodes && schema.nodes.paragraph;
+                if (paraType) {
+                    var lines = normalizedText.split('\n').map(function (l) { return l.trim(); }).filter(Boolean);
+                    var nodes = lines.map(function (line) {
+                        var cleanLine = line.replace(/\*\*(.*?)\*\*/g, '$1').replace(/__(.*?)__/g, '$1');
+                        return paraType.create(null, cleanLine ? schema.text(cleanLine) : null);
+                    });
+                    if (nodes.length > 0) {
+                        var tr = pmView.state.tr.replaceWith(0, pmView.state.doc.content.size, nodes);
+                        pmView.dispatch(tr);
+                        await new Promise(function (r) { setTimeout(r, 60); });
+                        if ((pmEl.innerText || '').trim().length > 5) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } catch (ePm) {}
+
+        pmEl.focus();
 
         var range = document.createRange();
         range.selectNodeContents(pmEl);
@@ -1754,9 +1877,18 @@ async function processReadingTask() {
             var answerText = '';
             try {
                 var parsed = safeParseJsonObject(rawRes);
-                answerText = parsed.answer || rawRes;
+                answerText = parsed.answer || '';
             } catch (parseErr) {
+                // Tuyệt đối không dán JSON cụt kiểu '{"answer":' vào ô bài đọc!
+                if (/^\s*\{/.test(rawRes)) {
+                    console.warn('[Phan Legend - Bài Đọc] Phản hồi JSON từ Gemini bị cụt, bỏ qua không điền:', rawRes.slice(0, 80));
+                    continue;
+                }
                 answerText = rawRes;
+            }
+            if (!answerText || answerText.trim().length < 15) {
+                console.warn('[Phan Legend - Bài Đọc] Đáp án quá ngắn hoặc rỗng ở Câu ' + tab.index + ', sẽ thử lại ở chu kỳ sau.');
+                continue;
             }
 
             var answer = formatFocusedReadingAnswer(answerText);
@@ -1951,7 +2083,7 @@ function parseExamQuestions() {
             var parsedChoice = parseChoiceOptionsFromContainer(optionsContainer, title);
 
             questions.push({
-                index: questions.length, type: 'CHOICE', title: title, hasCodeBlock: Boolean(card.querySelector('pre')),
+                index: questions.length, type: 'CHOICE', title: title, hasCodeBlock: isCodeRelatedQuestion(card, title),
                 container: card, optionsContainer: optionsContainer, isMultipleChoice: parsedChoice.isMultipleChoice, options: parsedChoice.options
             });
         });
@@ -1974,12 +2106,18 @@ function parseExamQuestions() {
         var title = extractQuestionTitlePreserveCode(qTitleEl).replace(/^Câu hỏi trắc nghiệm\s*/i, '').trim();
         var parsedChoice = parseChoiceOptionsFromContainer(optionsContainer, title);
         questions.push({
-            index: idx, type: 'CHOICE', title: title, hasCodeBlock: Boolean((optionsContainer.parentElement && optionsContainer.parentElement.querySelector('pre')) || headerBlock.querySelector('pre')),
+            index: idx, type: 'CHOICE', title: title, hasCodeBlock: isCodeRelatedQuestion(optionsContainer.parentElement || headerBlock, title),
             container: optionsContainer.parentElement, optionsContainer: optionsContainer, isMultipleChoice: parsedChoice.isMultipleChoice, options: parsedChoice.options
         });
     });
 
     return questions;
+}
+
+function isCodeRelatedQuestion(card, title) {
+    if (card && card.querySelector('pre')) return true;
+    var t = String(title || '');
+    return /\b(for\s+\w+\s+in\b|while\s+|def\s+\w+\(|print\s*\(|append\s*\(|pop\s*\(|remove\s*\(|insert\s*\(|clear\s*\(|undo\s*\(|redo\s*\(|is_balanced|self\.|\[\s*\d+\s*\]|in ra gì|kết quả cuối cùng|đoạn mã)/i.test(t);
 }
 
 function isExamQuestionAnswered(q) {
@@ -2295,7 +2433,7 @@ function formatExamQuestionForPrompt(q) {
         return 'Câu ' + qNum + ' [SẮP XẾP — trả về mảng số thứ tự [1, 2, ...]]:\n' + q.title +
             '\nCác mảnh:\n' + pieceList.map(function (t, idx) { return '  ' + (idx + 1) + ': ' + normalizeUnicodeText(t); }).join('\n');
     }
-    return 'Câu ' + qNum + (q.isMultipleChoice ? ' [CHỌN NHIỀU ĐÁP ÁN — trả về mảng chữ cái]' : ' [CHỌN 1 ĐÁP ÁN — trả về mảng 1 chữ cái]') + ':\n' +
+    return 'Câu ' + qNum + (q.hasCodeBlock ? ' [CÂU CODE — CHẠY TAY & KIỂM TRA KỸ 2 LẦN]' : '') + (q.isMultipleChoice ? ' [CHỌN NHIỀU ĐÁP ÁN — trả về mảng chữ cái]' : ' [CHỌN 1 ĐÁP ÁN — trả về mảng 1 chữ cái]') + ':\n' +
         q.title + '\n' +
         q.options.map(function (o) { return '  ' + o.letter + ': ' + normalizeUnicodeText(o.cleanText); }).join('\n');
 }
@@ -2354,7 +2492,7 @@ async function processQuizExamStage(questions) {
 
             var sysQuiz = 'Bạn là chuyên gia CNTT giải bài trắc nghiệm đạt 100/100 điểm.\n' +
                 'QUY TẮC BẮT BUỘC:\n' +
-                '1. Với mọi câu có đoạn code Python/thuật toán, hãy tự chạy tay từng dòng code, từng chỉ số vòng lặp và trạng thái list/stack thật chính xác.\n' +
+                '1. Với MỌI câu hỏi liên quan đến code/thuật toán: BẮT BUỘC tự chạy tay từng dòng code (theo dõi từng biến, chỉ số vòng lặp, thay đổi list/stack tại chỗ) và kiểm tra thật kỹ 2 lần trước khi chốt đáp án.\n' +
                 (isRetry ? '2. ĐÂY LÀ LƯỢT LÀM LẠI VÌ LẦN TRƯỚC CHƯA ĐẠT 100%: Hãy kiểm tra kỹ gấp đôi từng câu và từng bẫy nhỏ trong đề/code, không lặp lại lỗi sai cũ.\n' : '') +
                 (isRetry ? '3' : '2') + '. CHỈ xuất DUY NHẤT 1 khối JSON đúng định dạng {"answers": {"1": ["A"], "2": ["B"], ...}} cho đủ từ "1" đến "' + questions.length + '".\n' +
                 '   - Trắc nghiệm 1 đáp án: ["B"]; nhiều đáp án: ["A", "C"]\n' +
@@ -2375,6 +2513,51 @@ async function processQuizExamStage(questions) {
                 if (rawEntry === undefined || rawEntry === null) continue;
                 var val = (rawEntry && typeof rawEntry === 'object' && !Array.isArray(rawEntry) && Object.prototype.hasOwnProperty.call(rawEntry, 'a')) ? rawEntry.a : rawEntry;
                 if (val !== undefined && val !== null) normalizedSubmission[pKey] = val;
+            }
+
+            // KIỂM TRA LẦN 2 CHUYÊN SÂU CHO CÁC CÂU HỎI LIÊN QUAN ĐẾN CODE
+            var codeQuestions = questions.filter(function (q) { return q.hasCodeBlock && q.type === 'CHOICE'; });
+            if (codeQuestions.length > 0) {
+                console.log('%c[Phan Legend - Code Double-Check] Phát hiện ' + codeQuestions.length + ' câu liên quan đến code -> Đang kiểm tra kỹ LẦN 2 trên Gemini...', 'color: #f59e0b; font-weight: bold;');
+                var verifyBlocks = codeQuestions.map(function (q) {
+                    var qNum = q.index + 1;
+                    var pickedLetters = convertChoiceValToLetters(normalizedSubmission[String(qNum)], q);
+                    var pickedDesc = pickedLetters.map(function (l) {
+                        var o = q.options.find(function (opt) { return opt.letter === l; });
+                        return l + ' ("' + (o ? o.cleanText : '') + '")';
+                    }).join(', ');
+                    return formatExamQuestionForPrompt(q) + '\n=> Lần 1 đang chọn: ' + (pickedDesc || 'chưa rõ');
+                }).join('\n\n');
+
+                var sysDoubleCheck = 'BẠN ĐANG Ở BƯỚC KIỂM TRA LẦN 2 (DOUBLE-CHECK) CHUYÊN SÂU CHO CÁC CÂU HỎI CODE.\n' +
+                    'QUY TẮC BẮT BUỘC:\n' +
+                    '1. Tự chạy tay lại TỪ ĐẦU từng dòng code, từng biến, từng chỉ số vòng lặp (đặc biệt để ý các bẫy: xóa phần tử trong lúc duyệt for làm dịch chỉ số, remove(x) chỉ xóa phần tử khớp đầu tiên, pop(i) làm dịch phần tử phía sau, LIFO stack undo/redo, quên clear redo_stack, sai lệch biên index).\n' +
+                    '2. Nếu đáp án Lần 1 đã đúng sau khi chạy tay lại thì giữ nguyên; nếu phát hiện sai dù chỉ 1 chi tiết nhỏ thì SỬA NGAY sang đáp án đúng.\n' +
+                    '3. CHỈ xuất DUY NHẤT 1 khối JSON {"answers": {"số_câu": ["B"], ...}} cho đúng các câu code dưới đây.';
+
+                try {
+                    var rawVerify = await callGeminiWeb(sysDoubleCheck, verifyBlocks, { task: 'Code Double-Check (' + codeQuestions.length + ' câu)', timeoutMs: 65000 });
+                    var verifiedMap = safeParseQuizJson(rawVerify);
+                    codeQuestions.forEach(function (q) {
+                        var qKey = String(q.index + 1);
+                        if (!Object.prototype.hasOwnProperty.call(verifiedMap, qKey)) return;
+                        var vEntry = verifiedMap[qKey];
+                        var vVal = (vEntry && typeof vEntry === 'object' && !Array.isArray(vEntry) && Object.prototype.hasOwnProperty.call(vEntry, 'a')) ? vEntry.a : vEntry;
+                        var vLetters = convertChoiceValToLetters(vVal, q);
+                        if (vLetters.length > 0) {
+                            var oldL = convertChoiceValToLetters(normalizedSubmission[qKey], q).join(',');
+                            var newL = vLetters.join(',');
+                            if (oldL !== newL) {
+                                console.log('%c[Phan Legend - Code Double-Check] Phát hiện sai ở Câu ' + qKey + '! Đã sửa: ' + oldL + ' -> ' + newL, 'color: #10b981; font-weight: bold;');
+                            } else {
+                                console.log('%c[Phan Legend - Code Double-Check] Xác nhận Câu ' + qKey + ' = ' + newL + ' (đúng sau 2 lần kiểm tra).', 'color: #06b6d4;');
+                            }
+                            normalizedSubmission[qKey] = vLetters;
+                        }
+                    });
+                } catch (verifyErr) {
+                    console.warn('[Phan Legend - Code Double-Check] Bỏ qua kiểm tra lần 2 do lỗi:', verifyErr);
+                }
             }
 
             if (currentFailures.length > 0 && isSubmissionInBlacklist(normalizedSubmission, currentFailures, questions)) {
@@ -2530,11 +2713,12 @@ function processWatchingVideo() {
 }
 
 var POPUP_SUBMIT_BTN_REGEX = /^(nộp đáp án|xác nhận đáp án)$/i;
-var activeQuizText = '';
+var activeQuizKey = '';
 var triedIndices = new Set();
 var triedTexts = new Set();
 var lastChosenIndex = -1;
 var lastChosenText = '';
+var lastPopupSubmitted = false;
 var popupAiFailedForCurrentQuestion = false;
 
 function findPopupSubmitButton(root) {
@@ -2594,38 +2778,52 @@ function pickRandomPopupOption(options) {
     return options[Math.floor(Math.random() * options.length)];
 }
 
+function detectPopupWrongAnswerAlert(overlay) {
+    if (!overlay) return false;
+    var errEl = overlay.querySelector('[role="alert"], [class*="bg-error"], [class*="text-error"], [class*="text-red"], [class*="bg-red"], [class*="border-error"], [class*="border-red"]');
+    if (errEl && isNotDisplayNone(errEl)) {
+        var errTxt = normalizeUnicodeKey(errEl.innerText || '');
+        if (errTxt.length > 0 && !POPUP_SUBMIT_BTN_REGEX.test(errTxt)) return true;
+    }
+    return Array.from(overlay.querySelectorAll('p, span, div')).some(function (el) {
+        if (!isNotDisplayNone(el) || (el.children && el.children.length > 2)) return false;
+        var pt = normalizeUnicodeKey(el.innerText || '');
+        if (!pt || pt.length > 160) return false;
+        return pt.includes('chưa đúng') || pt.includes('chưa chính xác') || pt.includes('không chính xác') ||
+            pt.includes('đáp án sai') || pt.includes('chọn sai') || pt.includes('chọn lại') || pt.includes('thử lại');
+    });
+}
+
 async function processPopupQuiz(modal) {
     setBusy(true);
     try {
         if (!modal || !modal.root || !modal.root.isConnected) return;
         var overlay = modal.overlay || modal.root;
-        var questionText = modal.questionEl ? normalizeText(modal.questionEl.innerText || modal.questionEl.textContent) : '';
+        var allOptionButtons = extractPopupOptionButtons(modal.root);
+        if (allOptionButtons.length === 0) return;
 
-        if (questionText && questionText !== activeQuizText) {
-            activeQuizText = questionText;
+        var questionText = modal.questionEl ? normalizeText(modal.questionEl.innerText || modal.questionEl.textContent) : '';
+        var optionsSignature = allOptionButtons.map(function (b) { return normalizeUnicodeKey(b.innerText || b.textContent); }).sort().join('|');
+        var currentQuizKey = normalizeUnicodeKey(questionText) || optionsSignature;
+
+        if (currentQuizKey && currentQuizKey !== activeQuizKey) {
+            activeQuizKey = currentQuizKey;
             triedIndices.clear();
             triedTexts.clear();
             lastChosenIndex = -1;
             lastChosenText = '';
+            lastPopupSubmitted = false;
             popupAiFailedForCurrentQuestion = false;
         }
 
-        var errorAlert = overlay.querySelector('p[class*="bg-error"], p[class*="text-error"]') ||
-            Array.from(overlay.querySelectorAll('p, div')).find(function (p) {
-                if (p.children && p.children.length > 2) return false;
-                var pt = normalizeUnicodeKey(p.innerText || '');
-                return pt.includes('chưa đúng') || pt.includes('chọn lại') || pt.includes('không chính xác');
-            });
-
-        if (errorAlert && lastChosenIndex !== -1) {
+        var hasWrongAlert = detectPopupWrongAnswerAlert(overlay);
+        if ((hasWrongAlert || lastPopupSubmitted) && lastChosenIndex !== -1) {
             triedIndices.add(lastChosenIndex);
             if (lastChosenText) triedTexts.add(normalizeUnicodeKey(lastChosenText));
             popupAiFailedForCurrentQuestion = true;
-            console.warn('[Phan Legend - Video Quiz] Đáp án trước sai -> Loại trừ index ' + lastChosenIndex);
+            lastPopupSubmitted = false;
+            console.warn('[Phan Legend - Video Quiz] Đáp án trước SAI -> Loại trừ "' + lastChosenText.slice(0, 50) + '" và chuyển sang RANDOM loại trừ!');
         }
-
-        var allOptionButtons = extractPopupOptionButtons(modal.root);
-        if (allOptionButtons.length === 0) return;
 
         var availableOptions = [];
         allOptionButtons.forEach(function (btn, idx) {
@@ -2668,6 +2866,7 @@ async function processPopupQuiz(modal) {
             }
         } else {
             chosenOption = pickRandomPopupOption(availableOptions);
+            console.log('%c[Phan Legend - Video Quiz] RANDOM loại trừ (còn ' + availableOptions.length + ' đáp án chưa thử) -> Chọn: ' + (chosenOption ? chosenOption.text : ''), 'color: #f59e0b; font-weight: bold;');
         }
 
         if (!chosenOption) return;
@@ -2675,10 +2874,14 @@ async function processPopupQuiz(modal) {
         lastChosenText = chosenOption.text;
         await clickSimpleElement(chosenOption.button);
 
-        await submitWhenReady(
+        var submitted = await submitWhenReady(
             function () { return findPopupSubmitButton(modal.root) || findPopupSubmitButton(overlay); },
             { initialDelayMs: 80, maxAttempts: 25, intervalMs: 60, label: 'Video Popup Quiz' }
         );
+        if (submitted) {
+            lastPopupSubmitted = true;
+            await new Promise(function (r) { setTimeout(r, 650); });
+        }
     } catch (e) {
         console.error('[Phan Legend] Lỗi Popup Quiz:', e);
     } finally {
@@ -2833,11 +3036,12 @@ var resetOnNavigation = function () {
     syncPopupQuizFlag(false);
     lessonIdPath = window.location.pathname;
     readingTabStateMap = {};
-    activeQuizText = '';
+    activeQuizKey = '';
     triedIndices.clear();
     triedTexts.clear();
     lastChosenIndex = -1;
     lastChosenText = '';
+    lastPopupSubmitted = false;
     popupAiFailedForCurrentQuestion = false;
 };
 var origPush = history.pushState; history.pushState = function () { origPush.apply(this, arguments); resetOnNavigation(); };
