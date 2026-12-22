@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Rikkei LMS Auto Learner - v16.0 (Phan Legend - Gemini Web Bridge Edition)
 // @namespace    https://lms-student.rikkei.edu.vn/
-// @version      16.0.3
+// @version      16.0.4
 // @description  Tái cấu trúc hoàn toàn với cầu nối trực tiếp tab gemini.google.com (không cần API key, không cần Ollama): Xem video 2.0x + Popup-Quiz giữ nguyên 100%, Bài đọc tách riêng bám sát tài liệu & nhận xét, Quiz giải siêu nhanh 1 lượt trên Gemini + Sổ Đen chống xáo trộn & Surgical Retry.
 // @author       Phan Legend
 // @match        https://lms-student.rikkei.edu.vn/*
@@ -823,7 +823,8 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
         for (var i = 0; i < views.length; i++) {
             var tv = views[i];
             if (tv.querySelector('pre, code')) continue;
-            if (tv.dataset && tv.dataset.plSwitchedCode === '1') continue;
+            var attempts = Number((tv.dataset && tv.dataset.plSwitchAttempts) || '0');
+            if (attempts >= 2) continue;
             var btns = tv.querySelectorAll('gem-segmented-button-row.mode-toggle button, button.gem-segmented-button-action');
             for (var j = 0; j < btns.length; j++) {
                 var btn = btns[j];
@@ -832,7 +833,10 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
                 var pressed = btn.getAttribute('aria-pressed') === 'true' ||
                     (btn.classList && (btn.classList.contains('selected') || btn.classList.contains('is-selected') || btn.classList.contains('mat-button-toggle-checked')));
                 if (!pressed) {
-                    if (tv.dataset) tv.dataset.plSwitchedCode = '1';
+                    if (tv.dataset) {
+                        tv.dataset.plSwitchAttempts = String(attempts + 1);
+                        tv.dataset.plSwitchAt = String(Date.now());
+                    }
                     try { btn.click(); clickedAny = true; } catch (eClick) {}
                 }
                 break;
@@ -1146,8 +1150,19 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
                 var stopState = getGeminiStopButtonState();
                 var hasActions = hasCompletionActionsForLatestResponse(latestNode);
                 if (stopState !== 'active' && hasUnswitchedGeminiTreeView(latestNode)) {
-                    var didSwitch = switchGeminiTreeViewToCode(latestNode);
-                    if (didSwitch) {
+                    var tvs = latestNode.querySelectorAll('json-yaml-tree-view');
+                    var needClick = false;
+                    for (var ti = 0; ti < tvs.length; ti++) {
+                        var tv = tvs[ti];
+                        if (tv.querySelector('pre, code')) continue;
+                        var atts = Number((tv.dataset && tv.dataset.plSwitchAttempts) || '0');
+                        var lastAt = Number((tv.dataset && tv.dataset.plSwitchAt) || '0');
+                        if (atts === 0 || (atts === 1 && lastAt && (Date.now() - lastAt >= 400))) {
+                            needClick = true;
+                            break;
+                        }
+                    }
+                    if (needClick && switchGeminiTreeViewToCode(latestNode)) {
                         lastChangeAt = Date.now();
                         return;
                     }
@@ -1165,8 +1180,8 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
                 if (generating) return;
 
                 var treePending = hasUnswitchedGeminiTreeView(latestNode);
-                // Đợi tối đa ~600ms sau khi bấm "Mã" để DOM render <pre>/<code>; nếu vẫn còn Tree thì fallback reconstructJsonFromTreeView
-                if (treePending && stableMs < 600) return;
+                // Đợi tối đa ~1200ms sau khi bấm "Mã" để DOM render <pre>/<code>; nếu vẫn còn Tree thì fallback reconstructJsonFromTreeView
+                if (treePending && stableMs < 1200) return;
 
                 var jsonReady = checkJson(latestText);
 
@@ -1746,7 +1761,7 @@ async function callGeminiWeb(systemPrompt, userPrompt, opts) {
 }
 (function announceStartup() {
     console.log('%c========================================================', 'color: #10b981; font-weight: bold;');
-    console.log('%c   RIKKEI LMS AUTO LEARNER - PHAN LEGEND v16.0.3        ', 'color: #10b981; font-weight: bold; font-size: 15px;');
+    console.log('%c   RIKKEI LMS AUTO LEARNER - PHAN LEGEND v16.0.4        ', 'color: #10b981; font-weight: bold; font-size: 15px;');
     console.log('%c   Chế độ Gemini Web Bridge (tab gemini.google.com)     ', 'color: #3b82f6; font-weight: bold;');
     console.log('%c========================================================', 'color: #10b981; font-weight: bold;');
     setTimeout(function () {
@@ -2324,11 +2339,12 @@ function ensureMainWorldProseMirrorBridge() {
         scriptEl.textContent = '(function(){' +
             'if(window.__plPmBridgeReady)return;' +
             'window.__plPmBridgeReady=true;' +
-            'window.addEventListener("pl-tiptap-fill",function(ev){' +
+            'window.addEventListener("pl-tiptap-fill",function(){' +
                 'var el=document.querySelector("[data-pl-pm-target=\\"1\\"]");' +
                 'if(!el)return;' +
+                'var txt=el.getAttribute("data-pl-pm-text")||"";' +
                 'el.removeAttribute("data-pl-pm-target");' +
-                'var txt=(ev&&ev.detail&&typeof ev.detail.text==="string")?ev.detail.text:"";' +
+                'el.removeAttribute("data-pl-pm-text");' +
                 'if(!txt)return;' +
                 'try{' +
                     'var v=el.pmViewDesc&&el.pmViewDesc.view;' +
@@ -2363,15 +2379,20 @@ function tryFillViaMainWorldProseMirror(pmEl, normalizedText) {
     if (!ensureMainWorldProseMirrorBridge()) return false;
     try {
         var prev = document.querySelectorAll('[data-pl-pm-target="1"]');
-        for (var i = 0; i < prev.length; i++) prev[i].removeAttribute('data-pl-pm-target');
+        for (var i = 0; i < prev.length; i++) {
+            prev[i].removeAttribute('data-pl-pm-target');
+            prev[i].removeAttribute('data-pl-pm-text');
+        }
         pmEl.setAttribute('data-pl-pm-target', '1');
+        pmEl.setAttribute('data-pl-pm-text', normalizedText);
         var CEvt = (targetWin && targetWin.CustomEvent) || CustomEvent;
-        (targetWin || window).dispatchEvent(new CEvt('pl-tiptap-fill', { detail: { text: normalizedText } }));
-        if (pmEl.getAttribute('data-pl-pm-target') === '1') pmEl.removeAttribute('data-pl-pm-target');
+        (targetWin || window).dispatchEvent(new CEvt('pl-tiptap-fill'));
         return true;
     } catch (e) {
-        try { pmEl.removeAttribute('data-pl-pm-target'); } catch (e2) {}
         return false;
+    } finally {
+        try { pmEl.removeAttribute('data-pl-pm-target'); } catch (e2) {}
+        try { pmEl.removeAttribute('data-pl-pm-text'); } catch (e3) {}
     }
 }
 
@@ -3034,15 +3055,16 @@ async function processReadingTask() {
 
             var qTitleToAsk = panel.questionTitle || ('Câu hỏi số ' + tab.index + ' trong bài đọc');
             var qSignature = normalizeUnicodeKey(qTitleToAsk).slice(0, 80);
-            var tabKey = lessonIdPath + '_tab_' + tab.index + '_' + normalizeUnicodeKey(tab.rawText.replace(/\s+/g, ' ')).slice(0, 24) + '_' + qSignature;
+            var tabKey = lessonIdPath + '_tab_' + tab.index + '_' + qSignature;
+            var gradedSig = tab.isPassed ? 'passed' : (tab.isFailed ? ('failed:' + (tab.score !== null ? tab.score : '')) : (tab.score !== null ? ('score:' + tab.score) : ''));
             var tabState = readingTabStateMap[tabKey] || {
-                lastEditedAnswer: '', lastGradedBadge: '', editedWaitingSubmit: false,
-                retryCount: 0, submitFailCount: 0, cachedAnswer: '', cachedBadge: '',
+                lastEditedAnswer: '', lastGradedSig: '', editedWaitingSubmit: false,
+                retryCount: 0, submitFailCount: 0, cachedAnswer: '', cachedGradeSig: '',
                 aiFailCount: 0, fillFailCount: 0, lastAiCallAt: 0, exhausted: false
             };
             readingTabStateMap[tabKey] = tabState;
 
-            if (tabState.lastGradedBadge !== '' && tabState.lastGradedBadge !== currentBadge) {
+            if (tabState.lastGradedSig !== '' && gradedSig !== '' && tabState.lastGradedSig !== gradedSig) {
                 tabState.editedWaitingSubmit = false;
                 tabState.submitFailCount = 0;
                 tabState.aiFailCount = 0;
@@ -3050,14 +3072,14 @@ async function processReadingTask() {
                 tabState.exhausted = false;
                 tabState.cachedAnswer = '';
             }
-            if (tabState.exhausted || (tabState.editedWaitingSubmit && tabState.lastGradedBadge === currentBadge)) continue;
+            if (tabState.exhausted || (tabState.editedWaitingSubmit && (tabState.lastGradedSig === gradedSig || !gradedSig))) continue;
 
             var effectiveScore = tab.score !== null ? tab.score : panel.score;
             var isTabBelow70 = tab.isFailed || (effectiveScore !== null && effectiveScore < 70);
             var needRetryThisTab = isRetryMode || isTabBelow70 || Boolean(panel.feedback);
 
             if (!needRetryThisTab && !tab.isUnwritten && panel.currentAnswer.length > 15) {
-                tabState.lastGradedBadge = currentBadge;
+                tabState.lastGradedSig = gradedSig;
                 tabState.editedWaitingSubmit = true;
                 continue;
             }
@@ -3065,7 +3087,7 @@ async function processReadingTask() {
             if (needRetryThisTab) tabState.retryCount = (tabState.retryCount || 0) + 1;
 
             var answer = '';
-            if (tabState.cachedAnswer && tabState.cachedBadge === currentBadge) {
+            if (tabState.cachedAnswer && tabState.cachedGradeSig === gradedSig) {
                 answer = tabState.cachedAnswer;
             } else {
                 // Cooldown 5s giữa các lần gọi AI cho cùng 1 câu để không bao giờ spam Gemini
@@ -3135,7 +3157,7 @@ async function processReadingTask() {
 
                 answer = formatFocusedReadingAnswer(answerText);
                 tabState.cachedAnswer = answer;
-                tabState.cachedBadge = currentBadge;
+                tabState.cachedGradeSig = gradedSig;
                 tabState.aiFailCount = 0;
             }
 
@@ -3145,7 +3167,7 @@ async function processReadingTask() {
             if (filledOk) {
                 editedAnyTab = true;
                 tabState.lastEditedAnswer = normalizeUnicodeText(panel.editor.innerText || '', true);
-                tabState.lastGradedBadge = currentBadge;
+                tabState.lastGradedSig = gradedSig;
                 tabState.editedWaitingSubmit = true;
                 tabState.fillFailCount = 0;
             } else {
