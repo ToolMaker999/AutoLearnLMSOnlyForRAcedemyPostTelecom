@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Rikkei LMS Auto Learner - v16.0 (Phan Legend - Gemini Web Bridge Edition)
 // @namespace    https://lms-student.rikkei.edu.vn/
-// @version      16.0.4
+// @version      16.0.6
 // @description  Tái cấu trúc hoàn toàn với cầu nối trực tiếp tab gemini.google.com (không cần API key, không cần Ollama): Xem video 2.0x + Popup-Quiz giữ nguyên 100%, Bài đọc tách riêng bám sát tài liệu & nhận xét, Quiz giải siêu nhanh 1 lượt trên Gemini + Sổ Đen chống xáo trộn & Surgical Retry.
 // @author       Phan Legend
 // @match        https://lms-student.rikkei.edu.vn/*
@@ -16,6 +16,7 @@
 // @grant        GM_removeValueChangeListener
 // @grant        GM_openInTab
 // @grant        GM_xmlhttpRequest
+// @grant        window.focus
 // @grant        unsafeWindow
 // @connect      *
 // @run-at       document-start
@@ -25,6 +26,12 @@
 'use strict';
 
 var targetWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+
+function tryFocusCurrentTab() {
+    try {
+        if (typeof window.focus === 'function') window.focus();
+    } catch (e) {}
+}
 var VIDEO_SPEED = 2.0;
 var POPUP_QUIZ_ACTIVE_KEY = 'lms_popup_quiz_active';
 var POPUP_AI_TIMEOUT_MS = 14000;
@@ -429,15 +436,20 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
     var HANDLED_REQ_MAX = 40;
     var STALE_STOP_WAIT_MS = 6000;
 
-    var startPrimaryGeminiWorker = function () {
-        isPrimaryGeminiTab = true;
+    var PRIMARY_LEASE_MS = 18000;
+    var electInFlight = false;
+
+    function isLiveOtherWorker(hb) {
+        return Boolean(hb && hb.workerId && hb.workerId !== workerId && hb.ts && (Date.now() - hb.ts) < PRIMARY_LEASE_MS);
+    }
+
+    var onBecomePrimaryGeminiWorker = function () {
         loadHandledReqIds();
         sendGeminiHeartbeat();
         var pending = GM_getValue(BRIDGE_REQ_KEY, null);
         if (pending) tryHandleIncomingRequest(pending);
-        // Quan sát ngay khi Angular mount ô nhập liệu ở tab nền (không phụ thuộc timer bị bóp nhịp)
         waitForElementViaObserver(findGeminiInputBox, 30000).then(function (el) {
-            if (el) {
+            if (el && isPrimaryGeminiTab) {
                 sendGeminiHeartbeat();
                 var p = GM_getValue(BRIDGE_REQ_KEY, null);
                 if (p) tryHandleIncomingRequest(p);
@@ -445,19 +457,75 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
         });
     };
 
-    // Dùng Web Locks API (atomic 100% giữa mọi tab của Chrome) để đảm bảo TUYỆT ĐỐI chỉ 1 tab Gemini duy nhất được phép chạy
-    if (navigator && navigator.locks && typeof navigator.locks.request === 'function') {
-        navigator.locks.request('rikkei_lms_gemini_primary_worker_v16_2', function () {
-            startPrimaryGeminiWorker();
-            // Giữ khóa cho đến khi tab chính này đóng lại
-            return new Promise(function () {});
-        });
-    } else {
-        startPrimaryGeminiWorker();
+    // Bầu chọn tab chính theo lease (hết hạn 18s): KHÔNG giữ Web Lock vĩnh viễn để tab mới mở thay thế được tab cũ bị Chrome đóng băng
+    async function electPrimaryGeminiWorker() {
+        if (electInFlight) return isPrimaryGeminiTab;
+        electInFlight = true;
+        try {
+            var claim = function () {
+                var hb = null;
+                try { hb = GM_getValue(BRIDGE_HB_KEY, null); } catch (e) {}
+                if (isLiveOtherWorker(hb)) {
+                    if (isPrimaryGeminiTab) {
+                        isPrimaryGeminiTab = false;
+                        updateGeminiBridgeBadge('⏸️ LMS Bridge: Tab phụ (chỉ chạy 1 tab chính)', '#64748b');
+                    }
+                    return false;
+                }
+                var wasPrimary = isPrimaryGeminiTab;
+                isPrimaryGeminiTab = true;
+                var inputEl = findGeminiInputBox();
+                GM_setValue(BRIDGE_HB_KEY, {
+                    workerId: workerId,
+                    ready: Boolean(inputEl && isVisibleEl(inputEl)),
+                    busy: workerBusy,
+                    pongId: null,
+                    ts: Date.now()
+                });
+                if (!wasPrimary) onBecomePrimaryGeminiWorker();
+                return true;
+            };
+            if (navigator && navigator.locks && typeof navigator.locks.request === 'function') {
+                return await navigator.locks.request('rikkei_lms_gemini_primary_elect_v16_5', function () {
+                    return claim();
+                });
+            }
+            return claim();
+        } catch (eElect) {
+            return isPrimaryGeminiTab;
+        } finally {
+            electInFlight = false;
+        }
     }
+
+    electPrimaryGeminiWorker();
 
     function sleep(ms) {
         return new Promise(function (r) { setTimeout(r, ms); });
+    }
+
+    // Nhường 1 nhịp micro/macrotask KHÔNG bị Chrome bóp nhịp ở tab nền (ưu tiên MessageChannel, dự phòng _nativeSetTimeout 0)
+    function yieldNextTurn() {
+        return new Promise(function (resolve) {
+            if (typeof MessageChannel === 'function') {
+                try {
+                    var ch = new MessageChannel();
+                    ch.port1.onmessage = function () {
+                        try { ch.port1.close(); } catch (e1) {}
+                        try { ch.port2.close(); } catch (e2) {}
+                        resolve();
+                    };
+                    ch.port2.postMessage(1);
+                    return;
+                } catch (eMc) {}
+            }
+            _nativeSetTimeout(resolve, 0);
+        });
+    }
+
+    async function yieldTurns(count) {
+        var n = Math.max(1, Number(count) || 1);
+        for (var i = 0; i < n; i++) await yieldNextTurn();
     }
 
     // ---------------- Ring buffer req.id đã xử lý (lưu GM_setValue, sống sót qua reload / tự làm mới) ----------------
@@ -786,7 +854,7 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
     async function setGeminiInputPrompt(inputEl, promptText) {
         var text = String(promptText || '');
         try { inputEl.focus(); } catch (e0) {}
-        await sleep(30);
+        await yieldNextTurn();
 
         // 1. Ưu tiên execCommand('insertText') khi ô nhập đang focus (Quill/Angular nhận như gõ phím thật)
         var active = document.activeElement;
@@ -796,13 +864,13 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
                 selectAllInGeminiInput(inputEl);
                 document.execCommand('insertText', false, text);
             } catch (e1) {}
-            await sleep(80);
+            await yieldTurns(2);
             if (geminiInputHoldsPrompt(inputEl, text)) return true;
         }
 
         // 2. Dự phòng DOM <p> + beforeinput/input
         fillGeminiInputViaDom(inputEl, text);
-        await sleep(120);
+        await yieldTurns(3);
         if (geminiInputHoldsPrompt(inputEl, text) && findGeminiSendButton()) return true;
 
         // 3. Thử execCommand lần cuối kể cả khi kiểm tra focus thất bại
@@ -811,7 +879,7 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
             document.execCommand('insertText', false, text);
             inputEl.dispatchEvent(new Event('input', { bubbles: true }));
         } catch (e3) {}
-        await sleep(80);
+        await yieldTurns(2);
         return geminiInputHoldsPrompt(inputEl, text);
     }
 
@@ -1054,6 +1122,59 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
         });
     }
 
+    // Chờ tín hiệu gửi thành công bằng MutationObserver ngay lập tức (không phụ thuộc vòng lặp sleep bị Chrome bóp nhịp)
+    function waitForGeminiSubmissionSignal(before, promptLen, maxWaitMs) {
+        var immediate = getGeminiSubmissionSignal(before, promptLen);
+        if (immediate === 'strong') return Promise.resolve('strong');
+        return new Promise(function (resolve) {
+            var settled = false;
+            var obs = null;
+            var ticker = null;
+            var timer = null;
+            var softSince = 0;
+
+            var finish = function (val) {
+                if (settled) return;
+                settled = true;
+                if (obs) { try { obs.disconnect(); } catch (e0) {} }
+                if (ticker) { try { ticker.stop(); } catch (e1) {} }
+                if (timer) clearTimeout(timer);
+                resolve(val);
+            };
+
+            var evaluate = function () {
+                if (settled) return;
+                var sig = getGeminiSubmissionSignal(before, promptLen);
+                if (sig === 'strong') {
+                    finish('strong');
+                    return;
+                }
+                if (sig === 'weak' || sig === 'pending') {
+                    if (!softSince) softSince = Date.now();
+                    var softLimit = sig === 'pending' ? 8000 : 3000;
+                    if (Date.now() - softSince >= softLimit) {
+                        finish(sig === 'weak' ? 'weak' : 'pending');
+                    }
+                    return;
+                }
+                softSince = 0;
+            };
+
+            try {
+                var target = document.querySelector('#chat-history, main') || document.body;
+                obs = new MutationObserver(evaluate);
+                obs.observe(target, { childList: true, subtree: true, characterData: true, attributes: true });
+            } catch (eObs) {}
+
+            ticker = createBackgroundInterval(evaluate, 250);
+            timer = setTimeout(function () {
+                var lastSig = getGeminiSubmissionSignal(before, promptLen);
+                if (lastSig === 'strong' || lastSig === 'weak') finish(lastSig);
+                else finish('');
+            }, maxWaitMs || 3500);
+        });
+    }
+
     // Bấm Gửi và XÁC MINH câu lệnh đã thật sự được gửi; nếu câu lệnh vẫn nằm trong ô thì bấm lại / Enter (tối đa 3 lần)
     async function submitGeminiPromptVerified(inputEl, promptText, before) {
         var promptLen = String(promptText || '').replace(/\s+/g, '').length;
@@ -1063,31 +1184,16 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
             if (sendBtn) {
                 try { sendBtn.click(); } catch (eClick) {}
                 if (attempt > 0) {
-                    await sleep(600);
+                    await yieldTurns(3);
                     if (!getGeminiSubmissionSignal(before, promptLen)) pressEnterOnGeminiInput(curInput);
                 }
             } else {
                 pressEnterOnGeminiInput(curInput);
             }
 
-            var startedAt = Date.now();
-            var softSince = 0;
-            while (true) {
-                await sleep(150);
-                var signal = getGeminiSubmissionSignal(before, promptLen);
-                if (signal === 'strong') return true;
-                if (signal === 'weak' || signal === 'pending') {
-                    if (!softSince) softSince = Date.now();
-                    var softLimit = signal === 'pending' ? 8000 : 3000;
-                    if (Date.now() - softSince >= softLimit) {
-                        if (signal === 'weak') return true; // Ô nhập đã trống -> đã gửi, UI chưa kịp vẽ lượt mới
-                        return false; // Nút Ngừng disabled + câu lệnh vẫn nằm trong ô quá 8s -> kẹt
-                    }
-                    continue;
-                }
-                softSince = 0;
-                if (Date.now() - startedAt >= 2200) break;
-            }
+            var signal = await waitForGeminiSubmissionSignal(before, promptLen, 3500);
+            if (signal === 'strong' || signal === 'weak') return true;
+            if (signal === 'pending') return false;
 
             console.warn('[Phan Legend - Gemini Bridge] Câu lệnh vẫn nằm nguyên trong ô nhập (lần ' + (attempt + 1) + '/3) -> thử gửi lại...');
             curInput = findGeminiInputBox() || curInput;
@@ -1111,6 +1217,8 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
             var bgTicker = null;
             var hardTimer = null;
             var evalQueued = false;
+            var lastEvalAt = 0;
+            var trailingTimer = null;
             var jsonCacheText = null;
             var jsonCacheStrict = false;
             var jsonCacheLoose = false;
@@ -1119,6 +1227,7 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
                 if (observer) { try { observer.disconnect(); } catch (e) {} }
                 if (bgTicker) { try { bgTicker.stop(); } catch (e2) {} }
                 if (hardTimer) clearTimeout(hardTimer);
+                if (trailingTimer) _nativeClearTimeout(trailingTimer);
             };
 
             var finish = function (text) {
@@ -1199,13 +1308,40 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
                 }
             };
 
+            var runEvalNow = function () {
+                lastEvalAt = Date.now();
+                evaluateState();
+            };
+
             var queueEvaluate = function () {
                 if (evalQueued || settled) return;
                 evalQueued = true;
-                _nativeSetTimeout(function () {
+                var dispatchEval = function () {
                     evalQueued = false;
-                    evaluateState();
-                }, 120);
+                    if (settled) return;
+                    var elapsed = Date.now() - lastEvalAt;
+                    if (elapsed >= 120) {
+                        runEvalNow();
+                    } else if (!trailingTimer) {
+                        trailingTimer = _nativeSetTimeout(function () {
+                            trailingTimer = null;
+                            if (!settled) runEvalNow();
+                        }, 120 - elapsed);
+                    }
+                };
+                if (typeof MessageChannel === 'function') {
+                    try {
+                        var ch = new MessageChannel();
+                        ch.port1.onmessage = function () {
+                            try { ch.port1.close(); } catch (e1) {}
+                            try { ch.port2.close(); } catch (e2) {}
+                            dispatchEval();
+                        };
+                        ch.port2.postMessage(1);
+                        return;
+                    } catch (eMc) {}
+                }
+                _nativeSetTimeout(dispatchEval, 0);
             };
 
             try {
@@ -1265,6 +1401,7 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
     }
 
     async function executeGeminiPrompt(req) {
+        tryFocusCurrentTab();
         updateGeminiBridgeBadge('⚡ LMS Bridge: Đang xử lý ' + (req.task || 'yêu cầu') + '...', '#2563eb');
         var baseTimeoutMs = typeof req.timeoutMs === 'number' ? req.timeoutMs : 85000;
         var deadlineAt = (req.ts ? Number(req.ts) : Date.now()) + baseTimeoutMs;
@@ -1359,7 +1496,17 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
     }
 
     async function tryHandleIncomingRequest(req) {
-        if (!isPrimaryGeminiTab || isSelfResetting) return;
+        if (isSelfResetting) return;
+        var curHb = null;
+        try { curHb = GM_getValue(BRIDGE_HB_KEY, null); } catch (e) {}
+        if (isLiveOtherWorker(curHb)) {
+            isPrimaryGeminiTab = false;
+            return;
+        }
+        if (!isPrimaryGeminiTab) {
+            var won = await electPrimaryGeminiWorker();
+            if (!won) return;
+        }
         if (!req || !req.id || !req.prompt) return;
         if (workerBusy) return;
         // Giới hạn tuổi req khớp với timeoutMs của chính req (LMS sẽ tự hủy sau timeoutMs + 2s)
@@ -1386,6 +1533,13 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
     }
 
     function sendGeminiHeartbeat(pongId) {
+        var curHb = null;
+        try { curHb = GM_getValue(BRIDGE_HB_KEY, null); } catch (e) {}
+        if (isLiveOtherWorker(curHb)) {
+            isPrimaryGeminiTab = false;
+            updateGeminiBridgeBadge('⏸️ LMS Bridge: Tab phụ (chỉ chạy 1 tab chính)', '#64748b');
+            return;
+        }
         if (!isPrimaryGeminiTab) {
             updateGeminiBridgeBadge('⏸️ LMS Bridge: Tab phụ (chỉ chạy 1 tab chính)', '#64748b');
             return;
@@ -1415,9 +1569,17 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
         GM_addValueChangeListener(BRIDGE_REQ_KEY, function (name, oldVal, newVal) {
             if (newVal) tryHandleIncomingRequest(newVal);
         });
-        // Phản hồi PING ngay lập tức kể cả khi tab đang ở nền
+        // Phản hồi PING ngay lập tức kể cả khi tab đang ở nền; nếu tab chính cũ đã bị đóng băng (>18s) thì tab phụ tự ứng cử
         GM_addValueChangeListener(BRIDGE_PING_KEY, function (name, oldVal, newVal) {
-            if (newVal && newVal.id) sendGeminiHeartbeat(newVal.id);
+            if (!newVal || !newVal.id) return;
+            if (newVal.wake === true) tryFocusCurrentTab();
+            if (isPrimaryGeminiTab) {
+                sendGeminiHeartbeat(newVal.id);
+            } else {
+                electPrimaryGeminiWorker().then(function (won) {
+                    if (won) sendGeminiHeartbeat(newVal.id);
+                });
+            }
         });
     }
 
@@ -1435,12 +1597,20 @@ if (window.location.hostname.indexOf('gemini.google.com') !== -1) {
     window.addEventListener('pagehide', clearWorkerPresence);
 
     window.addEventListener('DOMContentLoaded', function () {
-        sendGeminiHeartbeat();
-        var pending = GM_getValue(BRIDGE_REQ_KEY, null);
-        if (pending) tryHandleIncomingRequest(pending);
+        if (isPrimaryGeminiTab) {
+            sendGeminiHeartbeat();
+            var pending = GM_getValue(BRIDGE_REQ_KEY, null);
+            if (pending) tryHandleIncomingRequest(pending);
+        } else {
+            electPrimaryGeminiWorker();
+        }
     });
 
     createBackgroundInterval(function () {
+        if (!isPrimaryGeminiTab) {
+            electPrimaryGeminiWorker();
+            return;
+        }
         sendGeminiHeartbeat();
         var pending = GM_getValue(BRIDGE_REQ_KEY, null);
         if (pending) tryHandleIncomingRequest(pending);
@@ -1548,7 +1718,8 @@ function isGeminiBridgeOnline() {
     return Boolean(hb && hb.ready && hb.ts && (Date.now() - hb.ts < 120000));
 }
 
-async function pingGeminiBridge(timeoutMs) {
+async function pingGeminiBridge(timeoutMs, opts) {
+    opts = opts || {};
     var pingId = 'ping_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
     var waitMs = typeof timeoutMs === 'number' ? timeoutMs : 1800;
 
@@ -1581,7 +1752,7 @@ async function pingGeminiBridge(timeoutMs) {
         pollTimer = createBackgroundInterval(function () { checkPong(GM_getValue(BRIDGE_HB_KEY, null)); }, 200);
         timer = setTimeout(function () { finish(false); }, waitMs);
 
-        GM_setValue(BRIDGE_PING_KEY, { id: pingId, ts: Date.now() });
+        GM_setValue(BRIDGE_PING_KEY, { id: pingId, wake: Boolean(opts.wake), ts: Date.now() });
     });
 }
 
@@ -1594,6 +1765,16 @@ async function ensureGeminiBridgeReady() {
     }
 
     var lastHb = GM_getValue(BRIDGE_HB_KEY, null);
+    if (lastHb && lastHb.ts) {
+        // Tab Gemini đang tồn tại nhưng có thể vừa bị Chrome đóng băng -> gửi wake ping để đánh thức và đợi ~1200ms
+        var wakeOk = await pingGeminiBridge(1200, { wake: true });
+        if (wakeOk) {
+            try { GM_setValue(BRIDGE_OPEN_LOCK_KEY, 0); } catch (eResetWake) {}
+            return true;
+        }
+    }
+
+    lastHb = GM_getValue(BRIDGE_HB_KEY, null);
     var tabAlive = Boolean(lastHb && lastHb.ts && (Date.now() - lastHb.ts) < 15000);
     if (tabAlive && lastHb.ready) {
         // Tab Gemini vẫn đập tim gần đây -> chỉ trễ do tab nền: PING lại 1 lần, KHÔNG xóa heartbeat & KHÔNG mở thêm tab
@@ -1615,15 +1796,15 @@ async function ensureGeminiBridgeReady() {
         if ((now - globalOpenLockTs > 25000) && (now - autoOpenedGeminiTabAt > 25000)) {
             autoOpenedGeminiTabAt = now;
             GM_setValue(BRIDGE_OPEN_LOCK_KEY, now);
-            console.log('%c[Phan Legend - Gemini Bridge] Không thấy tab gemini.google.com nào phản hồi PING -> Tự mở duy nhất 1 tab nền...', 'color: #3b82f6; font-weight: bold;');
+            console.log('%c[Phan Legend - Gemini Bridge] Không thấy tab gemini.google.com nào phản hồi PING -> Tự mở duy nhất 1 tab...', 'color: #3b82f6; font-weight: bold;');
             showPhanLegendToast(
                 'Đang kết nối Gemini Web...',
-                'Tự động mở duy nhất 1 tab gemini.google.com ở nền. Hãy giữ tab Gemini này mở cùng trình duyệt!',
+                'Tự động mở duy nhất 1 tab gemini.google.com. Hệ thống sẽ tự chuyển lại LMS sau khi xong!',
                 true
             );
             try {
                 if (typeof GM_openInTab === 'function') {
-                    GM_openInTab('https://gemini.google.com/app', { active: false, insert: true, setParent: true });
+                    GM_openInTab('https://gemini.google.com/app', { active: true, insert: true, setParent: true });
                 }
             } catch (e) {}
         }
@@ -1716,6 +1897,7 @@ async function callGeminiWeb(systemPrompt, userPrompt, opts) {
                 try { GM_removeValueChangeListener(listenerId); } catch (e) {}
             }
             clearOwnRequest();
+            tryFocusCurrentTab();
         };
 
         var checkRes = function (res) {
@@ -1761,7 +1943,7 @@ async function callGeminiWeb(systemPrompt, userPrompt, opts) {
 }
 (function announceStartup() {
     console.log('%c========================================================', 'color: #10b981; font-weight: bold;');
-    console.log('%c   RIKKEI LMS AUTO LEARNER - PHAN LEGEND v16.0.4        ', 'color: #10b981; font-weight: bold; font-size: 15px;');
+    console.log('%c   RIKKEI LMS AUTO LEARNER - PHAN LEGEND v16.0.6        ', 'color: #10b981; font-weight: bold; font-size: 15px;');
     console.log('%c   Chế độ Gemini Web Bridge (tab gemini.google.com)     ', 'color: #3b82f6; font-weight: bold;');
     console.log('%c========================================================', 'color: #10b981; font-weight: bold;');
     setTimeout(function () {
@@ -4667,8 +4849,24 @@ function detectCurrentStage() {
     return { stage: 'IDLE' };
 }
 
+var lastKeepAlivePingAt = 0;
+function maybePingGeminiKeepAlive() {
+    var now = Date.now();
+    if (now - lastKeepAlivePingAt < 30000) return;
+    var hb = null;
+    try { hb = GM_getValue(BRIDGE_HB_KEY, null); } catch (e) {}
+    if (!hb || !hb.ts || hb.busy) return;
+    if (now - hb.ts > 25000) {
+        lastKeepAlivePingAt = now;
+        try {
+            GM_setValue(BRIDGE_PING_KEY, { id: 'ka_' + now, ts: now });
+        } catch (e2) {}
+    }
+}
+
 function masterLoop() {
     checkWatchdog();
+    maybePingGeminiKeepAlive();
     syncPopupQuizFlag(Boolean(findActiveVideoQuestionModal()));
     if (isBusy) return;
 
